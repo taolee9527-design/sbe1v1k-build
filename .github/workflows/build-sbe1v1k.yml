@@ -1,0 +1,201 @@
+name: Build SBE1V1K OneNAS OpenWrt
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-setuptools rsync swig \
+            unzip zlib1g-dev file wget u-boot-tools device-tree-compiler zstd
+
+      - name: Clone OneNAS SBE1V1K OpenWrt source
+        run: |
+          git clone --depth=1 https://github.com/OneNAS-space/Askey_Spectrum_SBE1V1K.git openwrt
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply and verify Chapter 9 required patches (1, 3, 4)
+        working-directory: openwrt
+        run: |
+          # (1) Verify KERNEL_LOADADDR := 0x42200000
+          grep -q 'KERNEL_LOADADDR := 0x42200000' target/linux/qualcommbe/image/ipq95xx.mk
+          echo "OK [1]: KERNEL_LOADADDR := 0x42200000 verified"
+
+          # (3) Verify CONFIG_CMA=y in kernel config
+          grep -q '^CONFIG_CMA=y$' target/linux/qualcommbe/config-6.18
+          echo "OK [3]: CONFIG_CMA=y verified"
+
+          # (4) Remove bootargs = "cma=256M"; from chosen while keeping reserved-memory linux,cma
+          DTS="target/linux/qualcommbe/dts/ipq9570-sbe1v1k.dts"
+          sed -i '/bootargs = "cma=256M";/d' "$DTS"
+          if grep -q 'bootargs' "$DTS"; then
+            echo "ERROR: bootargs still present in $DTS"
+            exit 1
+          fi
+          grep -q 'linux,cma' "$DTS"
+          echo "OK [4]: removed bootargs from chosen and preserved linux,cma"
+          sed -n '20,50p' "$DTS"
+
+      - name: Generate and verify .config (Chapter 9 item 2 + LuCI + Nikki kmods)
+        working-directory: openwrt
+        run: |
+          cat > .config << 'EOF'
+          CONFIG_TARGET_qualcommbe=y
+          CONFIG_TARGET_qualcommbe_ipq95xx=y
+          CONFIG_TARGET_qualcommbe_ipq95xx_DEVICE_askey_sbe1v1k=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+
+          # WiFi 7 & SBE1V1K hardware drivers (Chapter 9 item 2)
+          CONFIG_DRIVER_11AC_SUPPORT=y
+          CONFIG_DRIVER_11AX_SUPPORT=y
+          CONFIG_DRIVER_11BE_SUPPORT=y
+          CONFIG_PACKAGE_kmod-mac80211=y
+          CONFIG_PACKAGE_kmod-ath=y
+          CONFIG_PACKAGE_kmod-ath12k=y
+          CONFIG_PACKAGE_ath12k-firmware-qcn9274=y
+          CONFIG_PACKAGE_ipq-wifi-askey_sbe1v1k=y
+          CONFIG_PACKAGE_kmod-qrtr-mhi=y
+          CONFIG_PACKAGE_kmod-qcom-qmi-helpers=y
+          CONFIG_PACKAGE_kmod-phy-realtek=y
+          CONFIG_PACKAGE_rtl826x-firmware=y
+          CONFIG_PACKAGE_kmod-hwmon-pwmfan=y
+          CONFIG_PACKAGE_kmod-leds-pwm=y
+
+          # LuCI Web UI (Chinese)
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+
+          # Kernel modules & tools required by Nikki transparent proxy
+          CONFIG_PACKAGE_kmod-nft-tproxy=y
+          CONFIG_PACKAGE_kmod-nft-socket=y
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_kmod-inet-diag=y
+          CONFIG_PACKAGE_ca-bundle=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ip-full=y
+          EOF
+
+          make defconfig
+
+          # Hard-verify item (2) symbols survived make defconfig
+          for sym in \
+            CONFIG_TARGET_qualcommbe_ipq95xx_DEVICE_askey_sbe1v1k=y \
+            CONFIG_DRIVER_11BE_SUPPORT=y \
+            CONFIG_PACKAGE_kmod-ath12k=y \
+            CONFIG_PACKAGE_ath12k-firmware-qcn9274=y \
+            CONFIG_PACKAGE_ipq-wifi-askey_sbe1v1k=y \
+            CONFIG_PACKAGE_kmod-mac80211=y \
+            CONFIG_PACKAGE_kmod-qrtr-mhi=y \
+            CONFIG_PACKAGE_kmod-qcom-qmi-helpers=y \
+            CONFIG_PACKAGE_kmod-phy-realtek=y \
+            CONFIG_PACKAGE_kmod-hwmon-pwmfan=y \
+            CONFIG_PACKAGE_luci=y \
+            CONFIG_PACKAGE_kmod-nft-tproxy=y \
+            CONFIG_PACKAGE_kmod-tun=y; do
+            grep -q "^${sym}$" .config || { echo "MISSING in .config: $sym"; exit 1; }
+          done
+          echo "OK [2]: all required .config symbols verified"
+
+      - name: Download source packages
+        working-directory: openwrt
+        run: |
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+          make download -j4
+
+      - name: Compile firmware
+        working-directory: openwrt
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Verify built images and prepare release bundle
+        working-directory: openwrt
+        run: |
+          OUT="$GITHUB_WORKSPACE/release-files"
+          mkdir -p "$OUT"
+          TARGET_DIR="bin/targets/qualcommbe/ipq95xx"
+          ls -lh "$TARGET_DIR"
+
+          INITRAMFS=$(ls "$TARGET_DIR"/*askey_sbe1v1k-initramfs-uImage.itb)
+          SYSUPGRADE=$(ls "$TARGET_DIR"/*askey_sbe1v1k-squashfs-sysupgrade.bin)
+          MANIFEST=$(ls "$TARGET_DIR"/*.manifest)
+
+          cp "$INITRAMFS" "$OUT/initramfs.itb"
+          cp "$INITRAMFS" "$OUT/"
+          cp "$SYSUPGRADE" "$OUT/"
+          cp "$MANIFEST" "$OUT/"
+
+          # Check initramfs size < 31 MiB (32505856 bytes)
+          SIZE=$(stat -c%s "$INITRAMFS")
+          echo "initramfs.itb size: $SIZE bytes" | tee "$OUT/build-check.txt"
+          if [ "$SIZE" -ge 32505856 ]; then
+            echo "WARNING: initramfs.itb exceeds 31 MiB!" | tee -a "$OUT/build-check.txt"
+          fi
+
+          # Extract kernel.fit and root.sq from sysupgrade.bin (for Route B if needed)
+          python3 - "$SYSUPGRADE" "$OUT" << 'PY'
+          import sys, tarfile, os
+          src, out = sys.argv[1], sys.argv[2]
+          with tarfile.open(src, 'r') as tf:
+              for m in tf.getmembers():
+                  if m.name.endswith('/kernel'):
+                      open(os.path.join(out, 'kernel.fit'), 'wb').write(tf.extractfile(m).read())
+                  elif m.name.endswith('/root'):
+                      open(os.path.join(out, 'root.sq'), 'wb').write(tf.extractfile(m).read())
+          PY
+
+          # Verify Load Address == 0x42200000
+          echo "=== dumpimage initramfs.itb ===" | tee -a "$OUT/build-check.txt"
+          dumpimage -l "$OUT/initramfs.itb" | tee -a "$OUT/build-check.txt"
+          dumpimage -l "$OUT/initramfs.itb" | grep -q '0x42200000'
+          echo "=== dumpimage kernel.fit ===" | tee -a "$OUT/build-check.txt"
+          dumpimage -l "$OUT/kernel.fit" | tee -a "$OUT/build-check.txt"
+          dumpimage -l "$OUT/kernel.fit" | grep -q '0x42200000'
+
+          # Verify built DTB does not contain bootargs
+          DTB=$(find build_dir -name '*ipq9570-sbe1v1k*.dtb' | head -n 1)
+          if [ -n "$DTB" ]; then
+            echo "=== Built DTB chosen node ($DTB) ===" | tee -a "$OUT/build-check.txt"
+            dtc -I dtb -O dts "$DTB" 2>/dev/null | awk '/chosen \{/,/\};/' | tee -a "$OUT/build-check.txt"
+            if dtc -I dtb -O dts "$DTB" 2>/dev/null | awk '/chosen \{/,/\};/' | grep -q 'bootargs'; then
+              echo "ERROR: bootargs found in compiled DTB!"
+              exit 1
+            fi
+          fi
+
+          # Verify key packages in manifest
+          echo "=== Manifest package check ===" | tee -a "$OUT/build-check.txt"
+          for pkg in kmod-ath12k ath12k-firmware-qcn9274 ipq-wifi-askey_sbe1v1k kmod-phy-realtek kmod-hwmon-pwmfan luci kmod-nft-tproxy kmod-tun; do
+            grep -E "^${pkg}[[:space:]]" "$MANIFEST" | tee -a "$OUT/build-check.txt"
+          done
+
+          # Generate sha256sums
+          (cd "$OUT" && sha256sum initramfs.itb kernel.fit root.sq *sysupgrade.bin > sha256sums.txt)
+          cat "$OUT/sha256sums.txt"
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SBE1V1K-OneNAS-Firmware
+          path: release-files/*
+          retention-days: 30
