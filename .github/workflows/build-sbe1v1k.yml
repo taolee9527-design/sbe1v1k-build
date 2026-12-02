@@ -53,7 +53,7 @@ jobs:
           echo "OK [4]: removed bootargs from chosen and preserved linux,cma"
           sed -n '20,50p' "$DTS"
 
-      - name: Generate and verify .config (Chapter 9 item 2 + LuCI + Nikki kmods)
+      - name: Generate and verify .config (Chapter 9 item 2 + LuCI zh-CN + ALL Nikki kmods)
         working-directory: openwrt
         run: |
           cat > .config << 'EOF'
@@ -78,17 +78,19 @@ jobs:
           CONFIG_PACKAGE_kmod-hwmon-pwmfan=y
           CONFIG_PACKAGE_kmod-leds-pwm=y
 
-          # LuCI Web UI (Chinese)
+          # LuCI Web UI (Simplified Chinese built-in)
           CONFIG_PACKAGE_luci=y
           CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_LUCI_LANG_zh_Hans=y
           CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
           CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
 
-          # Kernel modules & tools required by Nikki transparent proxy
+          # ALL kernel modules & tools required by Nikki (built natively against OneNAS kernel!)
           CONFIG_PACKAGE_kmod-nft-tproxy=y
           CONFIG_PACKAGE_kmod-nft-socket=y
           CONFIG_PACKAGE_kmod-tun=y
           CONFIG_PACKAGE_kmod-inet-diag=y
+          CONFIG_PACKAGE_kmod-dummy=y
           CONFIG_PACKAGE_ca-bundle=y
           CONFIG_PACKAGE_curl=y
           CONFIG_PACKAGE_ip-full=y
@@ -96,7 +98,7 @@ jobs:
 
           make defconfig
 
-          # Hard-verify item (2) symbols survived make defconfig
+          # Hard-verify item (2) + kmod-dummy survived make defconfig
           for sym in \
             CONFIG_TARGET_qualcommbe_ipq95xx_DEVICE_askey_sbe1v1k=y \
             CONFIG_DRIVER_11BE_SUPPORT=y \
@@ -110,10 +112,11 @@ jobs:
             CONFIG_PACKAGE_kmod-hwmon-pwmfan=y \
             CONFIG_PACKAGE_luci=y \
             CONFIG_PACKAGE_kmod-nft-tproxy=y \
-            CONFIG_PACKAGE_kmod-tun=y; do
+            CONFIG_PACKAGE_kmod-tun=y \
+            CONFIG_PACKAGE_kmod-dummy=y; do
             grep -q "^${sym}$" .config || { echo "MISSING in .config: $sym"; exit 1; }
           done
-          echo "OK [2]: all required .config symbols verified"
+          echo "OK [2]: all required .config symbols (including kmod-dummy) verified"
 
       - name: Download source packages
         working-directory: openwrt
@@ -183,9 +186,9 @@ jobs:
             fi
           fi
 
-          # Verify key packages in manifest
+          # Verify key packages in manifest (including kmod-dummy)
           echo "=== Manifest package check ===" | tee -a "$OUT/build-check.txt"
-          for pkg in kmod-ath12k ath12k-firmware-qcn9274 ipq-wifi-askey_sbe1v1k kmod-phy-realtek kmod-hwmon-pwmfan luci kmod-nft-tproxy kmod-tun; do
+          for pkg in kmod-ath12k ath12k-firmware-qcn9274 ipq-wifi-askey_sbe1v1k kmod-phy-realtek kmod-hwmon-pwmfan luci kmod-nft-tproxy kmod-tun kmod-dummy; do
             grep -E "^${pkg}[[:space:]]" "$MANIFEST" | tee -a "$OUT/build-check.txt"
           done
 
